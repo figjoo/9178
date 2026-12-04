@@ -1,0 +1,796 @@
+-- Fallen Survival | Liel · Rayfield UI v9 + 骨骼透视（红色） + 2D方框独立开关 + 自瞄预判 + 头部圆环
+
+local Rayfield = loadstring(game:HttpGet('https://sirius.menu/rayfield'))()
+
+local Players = game:GetService("Players")
+local RS = game:GetService("RunService")
+local WS = game:GetService("Workspace")
+local Camera = WS.CurrentCamera
+local LP = Players.LocalPlayer
+
+local Cfg = {
+    ESP_Players = false, ESP_Resources = false, ESP_Vision = false, ESP_Weapon = false,
+    ESP_Skeleton = false,
+    ESP_Box = false,
+    Aimbot = false, AimbotSmooth = 0.25, AimbotFOV = 150, AimbotVisibleCheck = true,
+    AimbotPrediction = 0.15,         -- 自瞄预判系数
+    HeadRingRadius = 8,              -- 骨骼头部圆环半径
+}
+
+local SCAN_COOLDOWN = 3.0
+local RAYCAST_BUDGET_PER_FRAME = 4
+local VISION_LENGTH = 20
+local WEAPON_CHECK_INTERVAL = 1.5
+
+local SKEL_COLOR = Color3.fromRGB(255, 0, 0)
+
+local function newDrawing(class)
+    local ok, d = pcall(function() local o = Drawing.new(class); o.Visible = false; return o end)
+    if ok then return d end
+end
+
+local fovCircle = newDrawing("Circle")
+if fovCircle then
+    fovCircle.Thickness = 2; fovCircle.Color = Color3.fromRGB(0,200,255)
+    fovCircle.Filled = false; fovCircle.Transparency = 1; fovCircle.Visible = false
+end
+
+-- ================= 骨骼定义 =================
+local BONES = {
+    {"Head", "neck"}, {"neck", "pelvis"},
+    {"neck", "lshoulder"}, {"lshoulder", "lelbow"}, {"lelbow", "lhand"},
+    {"neck", "rshoulder"}, {"rshoulder", "relbow"}, {"relbow", "rhand"},
+    {"pelvis", "lhip"}, {"lhip", "lknee"}, {"lknee", "lfoot"},
+    {"pelvis", "rhip"}, {"rhip", "rknee"}, {"rknee", "rfoot"},
+}
+
+local function createBoneLines()
+    local lines = {}
+    for i = 1, #BONES do
+        local l = newDrawing("Line")
+        if l then
+            l.Thickness = 1.5
+            l.Color = SKEL_COLOR
+            l.Transparency = 1
+            l.Visible = false
+        end
+        lines[i] = l
+    end
+    return lines
+end
+
+local function createHeadRing()
+    local c = newDrawing("Circle")
+    if c then
+        c.Thickness = 1.5
+        c.Radius = Cfg.HeadRingRadius
+        c.Filled = false
+        c.Color = SKEL_COLOR
+        c.Transparency = 1
+        c.Visible = false
+    end
+    return c
+end
+
+-- ================= 武器中文翻译 =================
+local WEAPON_CN = {
+    ["rock"]="石头", ["stone"]="石头", ["boulder"]="大石头", ["bone"]="骨头",
+    ["bone fragment"]="骨片", ["sharp rock"]="尖石",
+    ["club"]="木棒", ["wooden club"]="木棒", ["bone club"]="骨棒",
+    ["mace"]="钉锤", ["spiked club"]="钉棒", ["hammer"]="锤",
+    ["sledgehammer"]="大锤", ["war hammer"]="战锤", ["mallet"]="木槌",
+    ["spear"]="矛", ["stone spear"]="石矛", ["wooden spear"]="木矛",
+    ["wood spear"]="木矛", ["iron spear"]="铁矛", ["bronze spear"]="青铜矛",
+    ["metal spear"]="金属矛", ["bone spear"]="骨矛", ["sharpened stick"]="削尖木棍",
+    ["knife"]="刀", ["stone knife"]="石刀", ["wood knife"]="木刀",
+    ["wooden knife"]="木刀", ["bone knife"]="骨刀", ["metal knife"]="金属刀",
+    ["iron knife"]="铁刀", ["shiv"]="尖刀", ["sharp knife"]="利刀",
+    ["sword"]="剑", ["iron sword"]="铁剑", ["bronze sword"]="青铜剑",
+    ["metal sword"]="金属剑", ["steel sword"]="钢剑", ["long sword"]="长剑",
+    ["machete"]="砍刀", ["cleaver"]="切肉刀", ["kukri"]="弯刀",
+    ["hatchet"]="手斧", ["axe"]="斧", ["stone axe"]="石斧",
+    ["metal axe"]="金属斧", ["steel axe"]="钢斧", ["iron axe"]="铁斧",
+    ["battle axe"]="战斧", ["fire axe"]="消防斧", ["pickaxe"]="镐",
+    ["stone pickaxe"]="石镐", ["metal pickaxe"]="金属镐",
+    ["steel pickaxe"]="钢镐", ["iron pickaxe"]="铁镐",
+    ["war axe"]="战斧", ["tomahawk"]="战斧",
+    ["chainsaw"]="电锯", ["crowbar"]="撬棍", ["bat"]="棒球棍",
+    ["baton"]="警棍", ["scythe"]="镰刀", ["wrench"]="扳手",
+    ["pipe"]="管道", ["metal pipe"]="金属管",
+    ["baseball bat"]="棒球棍", ["spiked bat"]="钉棒",
+    ["bow"]="弓", ["wooden bow"]="木弓", ["crossbow"]="十字弩",
+    ["arrow"]="箭", ["compound bow"]="复合弓", ["long bow"]="长弓",
+    ["pistol"]="手枪", ["revolver"]="左轮", ["python"]="蟒蛇左轮",
+    ["glock"]="格洛克", ["m1911"]="M1911", ["deagle"]="沙漠之鹰",
+    ["handgun"]="手枪", ["semi pistol"]="半自动手枪",
+    ["gun"]="枪", ["rifle"]="步枪", ["sniper"]="狙击枪",
+    ["shotgun"]="霰弹枪", ["smg"]="冲锋枪", ["machine gun"]="机枪",
+    ["ak"]="AK", ["ak47"]="AK47", ["ak74"]="AK74", ["ak74u"]="AK74U",
+    ["ar"]="AR", ["ar15"]="AR15", ["m4"]="M4", ["m4a1"]="M4A1",
+    ["m16"]="M16", ["m14"]="M14", ["m249"]="M249", ["m60"]="M60",
+    ["uzi"]="乌兹", ["mp5"]="MP5", ["mp40"]="MP40", ["p90"]="P90",
+    ["vector"]="维克托", ["scorpion"]="蝎式", ["skorpion"]="蝎式",
+    ["pkm"]="PKM", ["rpk"]="RPK", ["lmg"]="轻机枪", ["hmg"]="重机枪",
+    ["barret"]="巴雷特", ["barrett"]="巴雷特", ["awp"]="AWP",
+    ["awm"]="AWM", ["kar98"]="Kar98", ["kar98k"]="Kar98K",
+    ["mosin"]="莫辛纳甘", ["remington"]="雷明顿",
+    ["double barrel"]="双管霰弹", ["double barrel shotgun"]="双管霰弹",
+    ["pump shotgun"]="泵动霰弹", ["pump action"]="泵动",
+    ["semi auto"]="半自动", ["semi automatic rifle"]="半自动步枪",
+    ["bolt action"]="栓动", ["bolt action rifle"]="栓动步枪",
+    ["assault rifle"]="突击步枪", ["battle rifle"]="战斗步枪",
+    ["nail gun"]="钉枪", ["nailgun"]="钉枪",
+    ["salvaged python"]="废土蟒蛇", ["salvaged ak47"]="废土AK47",
+    ["salvaged ak47u"]="废土AK47U", ["salvaged ak74u"]="废土AK74U",
+    ["salvaged pipe"]="废土管道枪", ["salvaged pipe rifle"]="废土管道步枪",
+    ["salvaged pipe shotgun"]="废土管道霰弹",
+    ["salvaged smg"]="废土冲锋枪", ["salvaged pump"]="废土泵动霰弹",
+    ["salvaged pump action"]="废土泵动霰弹",
+    ["salvaged skorpion"]="废土蝎式", ["salvaged rifle"]="废土步枪",
+    ["salvaged pistol"]="废土手枪",
+    ["military pkm"]="军规PKM", ["military m4a1"]="军规M4A1",
+    ["military barret"]="军规巴雷特", ["military barrett"]="军规巴雷特",
+    ["military ak47"]="军规AK47", ["military ak74"]="军规AK74",
+    ["military rifle"]="军规步枪", ["military shotgun"]="军规霰弹",
+    ["military sniper"]="军规狙击枪", ["military pistol"]="军规手枪",
+    ["improvised"]="简易", ["improvised rifle"]="简易步枪",
+    ["improvised pistol"]="简易手枪", ["improvised bow"]="简易弓",
+    ["improvised spear"]="简易矛", ["improvised knife"]="简易刀",
+    ["grenade"]="手雷", ["frag grenade"]="破片手雷",
+    ["molotov"]="燃烧瓶", ["molotov cocktail"]="燃烧瓶",
+    ["lighter"]="打火机", ["teargas"]="催泪弹",
+    ["smoke"]="烟雾弹", ["smoke grenade"]="烟雾弹",
+    ["flash"]="闪光弹", ["flashbang"]="闪光弹",
+    ["pipe bomb"]="管道炸弹", ["c4"]="C4",
+    ["tool"]="工具", ["weapon"]="武器", ["pick"]="镐",
+    ["torch"]="火把", ["flare"]="信号弹",
+    ["shovel"]="铲子", ["stone shovel"]="石铲",
+    ["repair tool"]="修理工具", ["building hammer"]="建造锤",
+    ["flashlight"]="手电筒", ["binoculars"]="望远镜",
+    ["bandage"]="绷带", ["medkit"]="医疗包",
+    ["apple"]="苹果", ["berry"]="浆果", ["mushroom"]="蘑菇",
+    ["water bottle"]="水瓶", ["canteen"]="水壶",
+    ["fur"]="兽皮", ["cloth"]="布料", ["leather"]="皮革",
+    ["rope"]="绳子", ["wood"]="木头", ["stone chunk"]="石块",
+    ["metal fragment"]="金属碎片", ["scrap"]="废料",
+}
+
+local WEAPON_LIST = {}
+for k in pairs(WEAPON_CN) do WEAPON_LIST[#WEAPON_LIST+1] = k end
+table.sort(WEAPON_LIST, function(a, b) return #a > #b end)
+
+local function translateWeapon(name)
+    if not name or name == "" then return name end
+    local ln = string.lower(name)
+    ln = ln:match("^%s*(.-)%s*$") or ln
+    if WEAPON_CN[ln] then return WEAPON_CN[ln] end
+    for _, kw in ipairs(WEAPON_LIST) do
+        if ln:find(kw, 1, true) then return WEAPON_CN[kw] end
+    end
+    return name
+end
+
+-- ================= 玩家 ESP =================
+local playerESP = {}
+local weaponCache = {}
+
+local function createPlayerESP(player)
+    if player == LP or playerESP[player] then return end
+    local e = {
+        Box = newDrawing("Square"), Name = newDrawing("Text"),
+        Health = newDrawing("Text"), Distance = newDrawing("Text"),
+        Vision = newDrawing("Line"), Weapon = newDrawing("Text"),
+        Bones = createBoneLines(),
+        HeadRing = createHeadRing(),
+    }
+    if e.Box then e.Box.Thickness = 1; e.Box.Color = Color3.fromRGB(0,255,0); e.Box.Filled = false end
+    if e.Name then e.Name.Size=12; e.Name.Center=true; e.Name.Outline=true; e.Name.Color=Color3.fromRGB(255,255,255) end
+    if e.Health then e.Health.Size=11; e.Health.Center=true; e.Health.Outline=true end
+    if e.Distance then e.Distance.Size=11; e.Distance.Center=true; e.Distance.Outline=true; e.Distance.Color=Color3.fromRGB(200,200,200) end
+    if e.Vision then
+        e.Vision.Thickness=1.5; e.Vision.Color=Color3.fromRGB(255,0,0)
+        e.Vision.Transparency=1; e.Vision.ZIndex=1; e.Vision.Visible=false
+    end
+    if e.Weapon then
+        e.Weapon.Size=12; e.Weapon.Center=true; e.Weapon.Outline=true
+        e.Weapon.Color=Color3.fromRGB(255,180,0)
+    end
+    playerESP[player] = e
+end
+
+local function hidePlayerESP(e)
+    for k, d in pairs(e) do
+        if k == "Bones" then
+            for _, l in ipairs(d) do if l then l.Visible = false end end
+        elseif d then
+            d.Visible = false
+        end
+    end
+end
+
+local function removePlayerESP(player)
+    local e = playerESP[player]; if not e then return end
+    for k, d in pairs(e) do
+        if k == "Bones" then
+            for _, l in ipairs(d) do pcall(function() l:Remove() end) end
+        else
+            pcall(function() d:Remove() end)
+        end
+    end
+    playerESP[player] = nil
+    weaponCache[player] = nil
+end
+
+-- ================= 武器识别 =================
+local BODY_NAMES = {
+    head=true, torso=true, ["upper torso"]=true, ["lower torso"]=true,
+    ["left arm"]=true, ["right arm"]=true, ["left leg"]=true, ["right leg"]=true,
+    lefthand=true, righthand=true, leftfoot=true, rightfoot=true,
+    humanoidrootpart=true, humanoid=true, animate=true, accessory=true, hair=true,
+}
+local SKIP_NAMES = {weld=true, weldconstraint=true, motor6d=true, attachment=true, bolt=true, grip=true, hitbox=true}
+local ATTACHMENT_KEYWORDS = {
+    "scope","sight","optic","red dot","holo","acog","mag","magazine","clip","ammo",
+    "grip","foregrip","handguard","silencer","suppressor","muzzle","flash hider","brake",
+    "stock","barrel","receiver","rail","mount","laser","flashlight","light","sling","bipod",
+    "瞄","镜","弹匣","握把","消音","枪口","枪托","枪管",
+}
+
+local function isAttachmentName(n)
+    if not n or n == "" then return false end
+    local ln = string.lower(n)
+    for _, kw in ipairs(ATTACHMENT_KEYWORDS) do
+        if ln:find(kw, 1, true) then return true end
+    end
+    return false
+end
+
+local function isSkippable(n)
+    if not n or n == "" then return true end
+    local ln = string.lower(n)
+    if BODY_NAMES[ln] then return true end
+    if SKIP_NAMES[ln] then return true end
+    if ln:find("weld") or ln:find("motor") or ln:find("attachment") or ln:find("bolt") then return true end
+    return false
+end
+
+local function findWeaponRoot(obj)
+    local cur = obj
+    local lastWeapon = nil
+    while cur and cur ~= WS do
+        if cur:IsA("Model") then
+            if cur:FindFirstChild("Handle") then lastWeapon = cur end
+            if not isSkippable(cur.Name) and not isAttachmentName(cur.Name) then lastWeapon = cur end
+        end
+        cur = cur.Parent
+    end
+    return lastWeapon
+end
+
+local function getWeaponName(char)
+    if not char then return nil end
+
+    local tool = char:FindFirstChildOfClass("Tool")
+    if tool and tool.Name ~= "" and not isAttachmentName(tool.Name) then
+        return tool.Name
+    end
+
+    for _, mn in ipairs({"RightHand", "Right Arm", "LeftHand", "Left Arm"}) do
+        local m = char:FindFirstChild(mn)
+        if m and m:IsA("BasePart") then
+            for _, c in ipairs(m:GetChildren()) do
+                if c:IsA("Model") and not isSkippable(c.Name) and not isAttachmentName(c.Name) then
+                    if c:FindFirstChild("Handle") then return c.Name end
+                end
+            end
+        end
+    end
+
+    for _, desc in ipairs(char:GetDescendants()) do
+        if desc:IsA("Model") and desc ~= char then
+            if isSkippable(desc.Name) or isAttachmentName(desc.Name) then continue end
+            local handle = desc:FindFirstChild("Handle")
+            if handle and handle:IsA("BasePart") then
+                local root = findWeaponRoot(desc)
+                if root and not isAttachmentName(root.Name) then return root.Name end
+                return desc.Name
+            end
+        end
+    end
+
+    for _, mn in ipairs({"RightHand", "Right Arm", "LeftHand", "Left Arm"}) do
+        local m = char:FindFirstChild(mn)
+        if m and m:IsA("BasePart") then
+            for _, c in ipairs(m:GetChildren()) do
+                if c:IsA("BasePart") and c.Name ~= "Handle"
+                   and not isSkippable(c.Name) and not isAttachmentName(c.Name) then
+                    if c.Parent and c.Parent:IsA("Model") and c.Parent ~= char then
+                        if not isAttachmentName(c.Parent.Name) then return c.Parent.Name end
+                    end
+                    return c.Name
+                end
+            end
+        end
+    end
+
+    for _, attr in ipairs({"EquippedWeapon", "CurrentWeapon", "Weapon", "Holding", "ToolName", "ActiveTool"}) do
+        local v = char:GetAttribute(attr)
+        if type(v) == "string" and v ~= "" and not isAttachmentName(v) then return v end
+        local child = char:FindFirstChild(attr)
+        if child and child:IsA("StringValue") and child.Value ~= "" and not isAttachmentName(child.Value) then
+            return child.Value
+        end
+    end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if hum then
+        for _, attr in ipairs({"EquippedTool", "ActiveTool", "CurrentWeapon"}) do
+            local v = hum:GetAttribute(attr)
+            if type(v) == "string" and v ~= "" and not isAttachmentName(v) then return v end
+        end
+    end
+
+    return nil
+end
+
+-- ================= 掩体判断 =================
+local visCache = {}
+local VIS_CACHE_TTL = 0.10
+local MAX_PIERCE = 10
+local THICK_WALL_THRESHOLD = 1.5
+
+local function isFallenSurvivalBlocker(part)
+    if not part or not part:IsA("BasePart") then return false end
+    if part.CanQuery == false then return false end
+    if part.Transparency >= 0.85 then return false end
+    local n = part.Name:lower()
+    if n:find("grass") or n:find("leaf") or n:find("bush") then return false end
+    if n:find("decal") or n:find("particle") or n:find("smoke") then return false end
+    if n:find("glass") or n:find("window") then return false end
+    if not part.CanCollide then return false end
+    if part.Size.Magnitude < 0.2 then return false end
+    if part.Size.Magnitude >= THICK_WALL_THRESHOLD then return true end
+    local mat = part.Material
+    if mat == Enum.Material.Concrete or mat == Enum.Material.Rock or
+       mat == Enum.Material.Metal or mat == Enum.Material.Wood or
+       mat == Enum.Material.Brick then return true end
+    if part.Size.Y > math.min(part.Size.X, part.Size.Z) * 1.5 then return true end
+    return false
+end
+
+local rayBudgetCounter = 0
+local function rayToTargetFallen(camPos, targetPos, targetChar, params)
+    if rayBudgetCounter >= RAYCAST_BUDGET_PER_FRAME then return false end
+    rayBudgetCounter = rayBudgetCounter + 1
+    local dir = targetPos - camPos
+    local totalDist = dir.Magnitude
+    if totalDist < 0.1 then return true end
+    local unit = dir.Unit
+    local origin = camPos
+    local traveled = 0
+    for _ = 1, MAX_PIERCE do
+        local remaining = targetPos - origin
+        if remaining.Magnitude < 0.1 then return true end
+        local result = WS:Raycast(origin, remaining, params)
+        if not result then return true end
+        if result.Instance:IsDescendantOf(targetChar) then return true end
+        if isFallenSurvivalBlocker(result.Instance) then return false end
+        local step = (result.Position - origin).Magnitude + 0.1
+        origin = origin + unit * step
+        traveled = traveled + step
+        if traveled >= totalDist then return true end
+    end
+    return false
+end
+
+local function doIsVisible(char)
+    if not char or not char.Parent then return false end
+    local cam = WS.CurrentCamera
+    if not cam then return false end
+    local camPos = cam.CFrame.Position
+    local head = char:FindFirstChild("Head")
+    local upper = char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso")
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    local samples = {}
+    if head and head:IsA("BasePart") then
+        samples[#samples+1] = head.Position
+        samples[#samples+1] = head.Position + Vector3.new(0.3, 0, 0)
+        samples[#samples+1] = head.Position - Vector3.new(0.3, 0, 0)
+    end
+    if upper and upper:IsA("BasePart") then samples[#samples+1] = upper.Position end
+    if hrp and hrp:IsA("BasePart") then
+        samples[#samples+1] = hrp.Position
+        samples[#samples+1] = hrp.Position + Vector3.new(0.5, 0, 0)
+        samples[#samples+1] = hrp.Position - Vector3.new(0.5, 0, 0)
+    end
+    if #samples == 0 then return false end
+    local ignore = { char }
+    if LP.Character then ignore[#ignore+1] = LP.Character end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = ignore
+    params.IgnoreWater = true; params.RespectCanCollide = false
+    for _, pos in ipairs(samples) do
+        if rayToTargetFallen(camPos, pos, char, params) then return true end
+    end
+    return false
+end
+
+local function isVisibleCached(player, char, tag)
+    local now = tick()
+    local c = visCache[player]
+    if not c then c = {}; visCache[player] = c end
+    local entry = c[tag]
+    if entry and now - entry.t < VIS_CACHE_TTL then return entry.v end
+    local v = doIsVisible(char)
+    c[tag] = { t = now, v = v }
+    return v
+end
+
+-- ================= 资源 ESP =================
+local resourceESP = {}
+local function isResource(p)
+    local n = p.Name:lower()
+    return n:find("stone") or n:find("iron") or n:find("phosphate") or n:find("wool")
+end
+local function scanResources()
+    for _, d in pairs(resourceESP) do pcall(function() d:Remove() end) end
+    resourceESP = {}
+    for _, p in pairs(WS:GetDescendants()) do
+        if p:IsA("BasePart") and isResource(p) then
+            local d = newDrawing("Text")
+            if d then
+                d.Size = 11; d.Center = true; d.Outline = true
+                d.Color = Color3.fromRGB(255, 200, 0); d.Text = p.Name
+                resourceESP[p] = d
+            end
+        end
+    end
+end
+
+local function worldToScreen(pos)
+    if not Camera then return nil end
+    local s, on = Camera:WorldToViewportPoint(pos)
+    if on then return Vector2.new(s.X, s.Y) end
+    return nil
+end
+
+-- ================= 骨骼关节计算 =================
+local function getSkeletonPoints(ch)
+    local pts = {}
+    local head = ch:FindFirstChild("Head")
+    if head then pts.Head = head.Position end
+    local upper = ch:FindFirstChild("UpperTorso")
+    local lower = ch:FindFirstChild("LowerTorso")
+    if upper and lower then
+        pts.neck = upper.Position + upper.CFrame.UpVector * 0.8
+        pts.lshoulder = upper.Position + upper.CFrame.RightVector * -1.0
+        pts.rshoulder = upper.Position + upper.CFrame.RightVector * 1.0
+        local lla, rla = ch:FindFirstChild("LeftLowerArm"), ch:FindFirstChild("RightLowerArm")
+        local lh, rh = ch:FindFirstChild("LeftHand"), ch:FindFirstChild("RightHand")
+        pts.lelbow = lla and lla.Position or pts.lshoulder
+        pts.relbow = rla and rla.Position or pts.rshoulder
+        pts.lhand = lh and lh.Position or pts.lelbow
+        pts.rhand = rh and rh.Position or pts.relbow
+        pts.pelvis = lower.Position - lower.CFrame.UpVector * 0.5
+        pts.lhip = lower.Position + lower.CFrame.RightVector * -0.5
+        pts.rhip = lower.Position + lower.CFrame.RightVector * 0.5
+        local lll, rll = ch:FindFirstChild("LeftLowerLeg"), ch:FindFirstChild("RightLowerLeg")
+        local lf, rf = ch:FindFirstChild("LeftFoot"), ch:FindFirstChild("RightFoot")
+        pts.lknee = lll and lll.Position or pts.lhip
+        pts.rknee = rll and rll.Position or pts.rhip
+        pts.lfoot = lf and lf.Position or pts.lknee
+        pts.rfoot = rf and rf.Position or pts.rknee
+    else
+        local torso = ch:FindFirstChild("Torso")
+        if torso then
+            pts.neck = torso.Position + Vector3.new(0, 0.5, 0)
+            pts.pelvis = torso.Position - Vector3.new(0, 0.5, 0)
+            pts.lshoulder = torso.Position + Vector3.new(-0.5, 0.5, 0)
+            pts.rshoulder = torso.Position + Vector3.new(0.5, 0.5, 0)
+            pts.lelbow = pts.lshoulder; pts.lhand = pts.lshoulder
+            pts.relbow = pts.rshoulder; pts.rhand = pts.rshoulder
+            pts.lhip = torso.Position + Vector3.new(-0.5, -0.5, 0)
+            pts.rhip = torso.Position + Vector3.new(0.5, -0.5, 0)
+            local la, ra = ch:FindFirstChild("Left Arm"), ch:FindFirstChild("Right Arm")
+            local ll, rl = ch:FindFirstChild("Left Leg"), ch:FindFirstChild("Right Leg")
+            if la then pts.lhand = la.Position end
+            if ra then pts.rhand = ra.Position end
+            pts.lknee = ll and ll.Position or pts.lhip
+            pts.rknee = rl and rl.Position or pts.rhip
+            pts.lfoot = pts.lknee
+            pts.rfoot = pts.rknee
+        end
+    end
+    return pts
+end
+
+local function updateSkeleton(e, ch)
+    if not e.Bones then return end
+    local pts = getSkeletonPoints(ch)
+    for i, pair in ipairs(BONES) do
+        local l = e.Bones[i]
+        if l then
+            local p1, p2 = pts[pair[1]], pts[pair[2]]
+            local a = p1 and worldToScreen(p1)
+            local b = p2 and worldToScreen(p2)
+            if a and b then
+                l.From = a; l.To = b; l.Visible = true
+            else
+                l.Visible = false
+            end
+        end
+    end
+    if e.HeadRing then
+        local hp = pts.Head
+        local sp = hp and worldToScreen(hp)
+        if sp then
+            e.HeadRing.Position = sp
+            e.HeadRing.Radius = Cfg.HeadRingRadius
+            e.HeadRing.Color = SKEL_COLOR
+            e.HeadRing.Visible = true
+        else
+            e.HeadRing.Visible = false
+        end
+    end
+end
+
+local function hideSkeleton(e)
+    if e.Bones then
+        for _, l in ipairs(e.Bones) do if l then l.Visible = false end end
+    end
+    if e.HeadRing then e.HeadRing.Visible = false end
+end
+
+-- ================= Rayfield UI =================
+local Window = Rayfield:CreateWindow({
+    Name = "Liel // Fallen Survival",
+    LoadingTitle = "加载中...",
+    LoadingSubtitle = "Liel UI",
+    Theme = "Amethyst", ShowText = "LIEL", ToggleUIKeybind = "K",
+    ConfigurationSaving = { Enabled = true, FolderName = "LielFallenSurvival", FileName = "config" },
+    KeySystem = false,
+})
+
+local ESPTab = Window:CreateTab("ESP", 4483362458)
+ESPTab:CreateSection("透视功能")
+
+ESPTab:CreateToggle({ Name = "玩家 ESP", CurrentValue = Cfg.ESP_Players, Flag = "ESPPlayersToggle",
+    Callback = function(v) Cfg.ESP_Players = v end })
+ESPTab:CreateToggle({ Name = "2D 方框", CurrentValue = Cfg.ESP_Box, Flag = "ESPBoxToggle",
+    Callback = function(v) Cfg.ESP_Box = v end })
+ESPTab:CreateToggle({ Name = "骨骼透视（红色）", CurrentValue = Cfg.ESP_Skeleton, Flag = "ESPSkeletonToggle",
+    Callback = function(v) Cfg.ESP_Skeleton = v end })
+ESPTab:CreateSlider({ Name = "头部圆环大小", Range = {4, 20}, Increment = 1, Suffix = " px",
+    CurrentValue = Cfg.HeadRingRadius, Flag = "HeadRingRadiusSlider",
+    Callback = function(v) Cfg.HeadRingRadius = v end })
+ESPTab:CreateToggle({ Name = "武器 ESP（中文）", CurrentValue = Cfg.ESP_Weapon, Flag = "ESPWeaponToggle",
+    Callback = function(v) Cfg.ESP_Weapon = v end })
+ESPTab:CreateToggle({ Name = "视线追踪", CurrentValue = Cfg.ESP_Vision, Flag = "ESPVisionToggle",
+    Callback = function(v) Cfg.ESP_Vision = v end })
+ESPTab:CreateSlider({ Name = "视线长度", Range = {5,50}, Increment = 1, Suffix = " studs",
+    CurrentValue = VISION_LENGTH, Flag = "VisionLengthSlider",
+    Callback = function(v) VISION_LENGTH = v end })
+ESPTab:CreateToggle({ Name = "资源 ESP", CurrentValue = Cfg.ESP_Resources, Flag = "ESPResourcesToggle",
+    Callback = function(v) Cfg.ESP_Resources = v; if v then scanResources() end end })
+
+local CombatTab = Window:CreateTab("Combat", 4483362458)
+CombatTab:CreateSection("自动瞄准")
+CombatTab:CreateToggle({ Name = "启用自瞄", CurrentValue = Cfg.Aimbot, Flag = "AimbotToggle",
+    Callback = function(v) Cfg.Aimbot = v end })
+CombatTab:CreateSlider({ Name = "FOV 半径", Range = {10,500}, Increment = 5, Suffix = " px",
+    CurrentValue = Cfg.AimbotFOV, Flag = "AimbotFOVSlider",
+    Callback = function(v) Cfg.AimbotFOV = v; if fovCircle then fovCircle.Radius = v end end })
+CombatTab:CreateSlider({ Name = "平滑度", Range = {0.01,1}, Increment = 0.01,
+    CurrentValue = Cfg.AimbotSmooth, Flag = "AimbotSmoothSlider",
+    Callback = function(v) Cfg.AimbotSmooth = v end })
+CombatTab:CreateSlider({ Name = "预判系数", Range = {0, 0.5}, Increment = 0.01,
+    CurrentValue = Cfg.AimbotPrediction, Flag = "AimbotPredictionSlider",
+    Callback = function(v) Cfg.AimbotPrediction = v end })
+CombatTab:CreateToggle({ Name = "掩体判断", CurrentValue = Cfg.AimbotVisibleCheck, Flag = "AimbotVisibleCheckToggle",
+    Callback = function(v) Cfg.AimbotVisibleCheck = v end })
+
+-- ================= 玩家进出 =================
+Players.PlayerAdded:Connect(createPlayerESP)
+Players.PlayerRemoving:Connect(function(p) removePlayerESP(p); visCache[p] = nil end)
+for _, p in pairs(Players:GetPlayers()) do createPlayerESP(p) end
+
+-- ================= 主循环 =================
+local lastScan = 0
+RS.RenderStepped:Connect(function()
+    Camera = WS.CurrentCamera
+    if not Camera then return end
+    rayBudgetCounter = 0
+    local now = tick()
+
+    if fovCircle then
+        if Cfg.Aimbot then
+            fovCircle.Position = Camera.ViewportSize / 2
+            fovCircle.Radius = Cfg.AimbotFOV; fovCircle.Visible = true
+        else fovCircle.Visible = false end
+    end
+
+    if Cfg.ESP_Resources then
+        if now - lastScan > SCAN_COOLDOWN then lastScan = now; pcall(scanResources) end
+        for p, d in pairs(resourceESP) do
+            if p and p.Parent then
+                local sp = worldToScreen(p.Position + Vector3.new(0, p.Size.Y * 0.5 + 1, 0))
+                if sp then d.Position = sp; d.Visible = true else d.Visible = false end
+            else pcall(function() d:Remove() end); resourceESP[p] = nil end
+        end
+    else
+        for _, d in pairs(resourceESP) do d.Visible = false end
+    end
+
+    if Cfg.ESP_Players or Cfg.ESP_Box or Cfg.ESP_Vision or Cfg.ESP_Weapon or Cfg.ESP_Skeleton then
+        for player, e in pairs(playerESP) do
+            local char = player.Character
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            local head = char and char:FindFirstChild("Head")
+
+            if not hrp or not hum or hum.Health <= 0 then
+                hidePlayerESP(e)
+                weaponCache[player] = nil
+                continue
+            end
+
+            -- 2D 方框：独立开关
+            if Cfg.ESP_Box then
+                local sp = worldToScreen(hrp.Position)
+                if sp then
+                    local dist = (Camera.CFrame.Position - hrp.Position).Magnitude
+                    local topSp = head and worldToScreen(head.Position + Vector3.new(0, 0.5, 0))
+                    local botSp = worldToScreen(hrp.Position - Vector3.new(0, 3, 0))
+                    local boxH, boxW
+                    if topSp and botSp then boxH = math.abs(botSp.Y - topSp.Y); boxW = boxH * 0.55
+                    else boxH = math.clamp(3000 / dist, 12, 200); boxW = boxH * 0.55 end
+                    local topY = topSp and topSp.Y or (sp.Y - boxH * 0.7)
+                    local visible = isVisibleCached(player, char, "esp")
+                    local boxColor = visible and Color3.fromRGB(0,255,0) or Color3.fromRGB(255,0,0)
+                    if e.Box then
+                        e.Box.Size = Vector2.new(boxW, boxH)
+                        e.Box.Position = Vector2.new(sp.X - boxW/2, topY)
+                        e.Box.Color = boxColor; e.Box.Visible = true
+                    end
+                else
+                    if e.Box then e.Box.Visible = false end
+                end
+            else
+                if e.Box then e.Box.Visible = false end
+            end
+
+            -- 名称 / 血量 / 距离
+            if Cfg.ESP_Players then
+                local sp = worldToScreen(hrp.Position)
+                if sp then
+                    local dist = (Camera.CFrame.Position - hrp.Position).Magnitude
+                    local topSp = head and worldToScreen(head.Position + Vector3.new(0, 0.5, 0))
+                    local botSp = worldToScreen(hrp.Position - Vector3.new(0, 3, 0))
+                    local boxH
+                    if topSp and botSp then boxH = math.abs(botSp.Y - topSp.Y)
+                    else boxH = math.clamp(3000 / dist, 12, 200) end
+                    local topY = topSp and topSp.Y or (sp.Y - boxH * 0.7)
+                    local visible = isVisibleCached(player, char, "esp")
+                    local boxColor = visible and Color3.fromRGB(0,255,0) or Color3.fromRGB(255,0,0)
+                    if e.Name then
+                        e.Name.Text = player.Name; e.Name.Position = Vector2.new(sp.X, topY - 12)
+                        e.Name.Color = boxColor; e.Name.Visible = true
+                    end
+                    if e.Health then
+                        e.Health.Text = "HP: " .. math.floor(hum.Health)
+                        e.Health.Color = hum.Health > 50 and Color3.fromRGB(0,255,0) or Color3.fromRGB(255,0,0)
+                        e.Health.Position = Vector2.new(sp.X, topY + boxH + 2); e.Health.Visible = true
+                    end
+                    if e.Distance then
+                        e.Distance.Text = math.floor(dist) .. "m"
+                        e.Distance.Position = Vector2.new(sp.X, topY + boxH + 14); e.Distance.Visible = true
+                    end
+                else
+                    if e.Name then e.Name.Visible = false end
+                    if e.Health then e.Health.Visible = false end
+                    if e.Distance then e.Distance.Visible = false end
+                end
+            else
+                if e.Name then e.Name.Visible = false end
+                if e.Health then e.Health.Visible = false end
+                if e.Distance then e.Distance.Visible = false end
+            end
+
+            -- 红色骨骼透视 + 头部圆环
+            if Cfg.ESP_Skeleton then
+                updateSkeleton(e, char)
+            else
+                hideSkeleton(e)
+            end
+
+            if Cfg.ESP_Vision and e.Vision then
+                if head and head:IsA("BasePart") then
+                    local startPos = head.Position
+                    local endPos = startPos + head.CFrame.LookVector * VISION_LENGTH
+                    local ss, onS = Camera:WorldToViewportPoint(startPos)
+                    local es, onE = Camera:WorldToViewportPoint(endPos)
+                    if onS or onE then
+                        e.Vision.From = Vector2.new(ss.X, ss.Y)
+                        e.Vision.To = Vector2.new(es.X, es.Y)
+                        e.Vision.Visible = true
+                    else e.Vision.Visible = false end
+                else e.Vision.Visible = false end
+            else
+                if e.Vision then e.Vision.Visible = false end
+            end
+
+            if Cfg.ESP_Weapon and e.Weapon then
+                local wc = weaponCache[player]
+                if not wc or now - wc.t > WEAPON_CHECK_INTERVAL then
+                    local rawName = getWeaponName(char)
+                    wc = { name = rawName and translateWeapon(rawName) or nil, t = now }
+                    weaponCache[player] = wc
+                end
+                if wc.name then
+                    local sp = worldToScreen(hrp.Position)
+                    if sp then
+                        local dist = (Camera.CFrame.Position - hrp.Position).Magnitude
+                        local topSp = head and worldToScreen(head.Position + Vector3.new(0, 0.5, 0))
+                        local botSp = worldToScreen(hrp.Position - Vector3.new(0, 3, 0))
+                        local boxH
+                        if topSp and botSp then boxH = math.abs(botSp.Y - topSp.Y)
+                        else boxH = math.clamp(3000 / dist, 12, 200) end
+                        local topY = topSp and topSp.Y or (sp.Y - boxH * 0.7)
+                        e.Weapon.Text = wc.name
+                        e.Weapon.Position = Vector2.new(sp.X, topY + boxH + 26)
+                        e.Weapon.Visible = true
+                    else e.Weapon.Visible = false end
+                else e.Weapon.Visible = false end
+            else
+                if e.Weapon then e.Weapon.Visible = false end
+            end
+        end
+    else
+        for _, e in pairs(playerESP) do hidePlayerESP(e) end
+    end
+
+    -- 自瞄（含可调预判）
+    if Cfg.Aimbot then
+        local center = Camera.ViewportSize / 2
+        local radius = Cfg.AimbotFOV
+        local candidates = {}
+        for _, player in pairs(Players:GetPlayers()) do
+            if player == LP then continue end
+            local char = player.Character
+            local head = char and char:FindFirstChild("Head")
+            if not head then continue end
+            local sp = worldToScreen(head.Position)
+            if not sp then continue end
+            local d = (sp - center).Magnitude
+            if d <= radius then
+                candidates[#candidates+1] = { player = player, char = char, head = head, dist = d }
+            end
+        end
+        table.sort(candidates, function(a, b) return a.dist < b.dist end)
+        local target = nil
+        if Cfg.AimbotVisibleCheck then
+            for _, c in ipairs(candidates) do
+                if isVisibleCached(c.player, c.char, "aim") then target = c; break end
+            end
+        else target = candidates[1] end
+
+        if target then
+            local aimPos = target.head.Position
+            -- 预判：用目标当前速度乘以系数，提前瞄准移动方向
+            if Cfg.AimbotPrediction > 0 then
+                local hrp = target.char:FindFirstChild("HumanoidRootPart")
+                if hrp then
+                    aimPos = aimPos + hrp.AssemblyLinearVelocity * Cfg.AimbotPrediction
+                end
+            end
+            local targetCF = CFrame.new(Camera.CFrame.Position, aimPos)
+            Camera.CFrame = Camera.CFrame:Lerp(targetCF, Cfg.AimbotSmooth)
+        end
+    end
+end)
+
+Rayfield:Notify({
+    Title = "Liel · Fallen Survival",
+    Content = "加载完成",
+    Duration = 4,
+})
